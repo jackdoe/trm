@@ -446,6 +446,23 @@ fn fg_cmd() -> Option<String> {
     Some(base.into())
 }
 
+fn quit() {
+    if let Some(cmd) = fg_cmd() {
+        let keep = unsafe {
+            let alert: Id = msg![Id: msg![Id: cls("NSAlert"), "alloc"], "init"];
+            let _: () = msg![(): alert, "setMessageText:", Id: nsstr(&format!("{} is still running", cmd))];
+            let _: () = msg![(): alert, "setInformativeText:", Id: nsstr("Quitting will end it.")];
+            let _: Id = msg![Id: alert, "addButtonWithTitle:", Id: nsstr("Cancel")];
+            let _: Id = msg![Id: alert, "addButtonWithTitle:", Id: nsstr("Quit")];
+            let resp: i64 = msg![i64: alert, "runModal"];
+            let _: () = msg![(): alert, "release"];
+            resp == 1000
+        };
+        if keep { return }
+    }
+    std::process::exit(0);
+}
+
 // the byte the backspace key sends: the tty's current VERASE control char,
 // so line editors that bind backspace from `stty erase` (e.g. python 3.13's
 // pyrepl) agree with us even when a dotfile remaps erase to ^H
@@ -1000,7 +1017,7 @@ extern "C" fn v_key_down(this: Id, _c: SEL, ev: Id) {
                 }
             }
         }
-        Act::Quit => std::process::exit(0),
+        Act::Quit => quit(),
         Act::Eat => {}
         Act::Pass => unsafe {
             let arr: Id = msg![Id: cls("NSArray"), "arrayWithObject:", Id: ev];
