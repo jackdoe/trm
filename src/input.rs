@@ -46,20 +46,26 @@ fn tilde_key(code: u32, mods: u64) -> Act {
     }
 }
 
-pub fn key(ch: u16, mods: u64, m: &Modes, erase: u8) -> Act {
+pub fn key(ch: u16, mut mods: u64, m: &Modes, erase: u8) -> Act {
+    if mods & CMD != 0 && (ch as u8).to_ascii_lowercase() == b'q' {
+        return Act::Quit;
+    }
+    if mods & (CTRL | SHIFT) == CTRL | SHIFT && mods & (ALT | CMD) == 0 {
+        match (ch as u8).to_ascii_lowercase() {
+            b'q' => return Act::Quit,
+            b'n' => return Act::NewWindow,
+            b'c' => return Act::Copy,
+            b'v' => return Act::Paste,
+            b'=' | b'+' => return Act::Font(1.0),
+            b'-' => return Act::Font(-1.0),
+            b']' => return Act::Gamma(-0.05),
+            b'[' => return Act::Gamma(0.05),
+            b'p' => return Act::Phosphor,
+            _ => {}
+        }
+    }
     if mods & CMD != 0 {
-        return match ch as u8 {
-            b'q' => Act::Quit,
-            b'n' => Act::NewWindow,
-            b'c' => Act::Copy,
-            b'v' => Act::Paste,
-            b'=' | b'+' => Act::Font(1.0),
-            b'-' => Act::Font(-1.0),
-            b']' => Act::Gamma(-0.05),
-            b'[' => Act::Gamma(0.05),
-            b'p' => Act::Phosphor,
-            _ => Act::Eat,
-        };
+        mods = mods & !CMD | ALT;
     }
     match ch {
         0xf700..=0xf703 => letter_key(['A', 'B', 'D', 'C'][(ch - 0xf700) as usize], mods, m.ckm),
@@ -243,6 +249,13 @@ impl Sel {
 mod tests {
     use super::*;
 
+    fn bytes(a: Act) -> Vec<u8> {
+        match a {
+            Act::Write(b) => b,
+            _ => panic!("expected write"),
+        }
+    }
+
     #[test]
     fn paste_hygiene() {
         assert_eq!(clean_paste(b"ab\x1b[201~cd", false), b"ab[201~cd");
@@ -257,6 +270,23 @@ mod tests {
         assert_eq!(shell_quote("/usr/bin/cc"), "/usr/bin/cc");
         assert_eq!(shell_quote("/tmp/my file.txt"), "'/tmp/my file.txt'");
         assert_eq!(shell_quote("/a/it's"), "'/a/it'\\''s'");
+    }
+
+    #[test]
+    fn command_is_meta() {
+        let m = Modes::default();
+        assert_eq!(bytes(key(b'x' as u16, CMD, &m, 0x7f)), b"\x1bx");
+        assert_eq!(bytes(key(b'c' as u16, CMD, &m, 0x7f)), b"\x1bc");
+        assert_eq!(bytes(key(b'v' as u16, CMD, &m, 0x7f)), b"\x1bv");
+        assert!(matches!(key(b'q' as u16, CMD, &m, 0x7f), Act::Quit));
+    }
+
+    #[test]
+    fn copy_paste_shortcuts() {
+        let m = Modes::default();
+        assert!(matches!(key(b'c' as u16, CTRL | SHIFT, &m, 0x7f), Act::Copy));
+        assert!(matches!(key(b'v' as u16, CTRL | SHIFT, &m, 0x7f), Act::Paste));
+        assert_eq!(bytes(key(b'c' as u16, CTRL | SHIFT | CMD, &m, 0x7f)), b"\x1b\x03");
     }
 
     #[test]
