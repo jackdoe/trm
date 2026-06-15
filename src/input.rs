@@ -47,15 +47,17 @@ fn tilde_key(code: u32, mods: u64) -> Act {
 }
 
 pub fn key(ch: u16, mut mods: u64, m: &Modes, erase: u8) -> Act {
-    if mods & CMD != 0 && (ch as u8).to_ascii_lowercase() == b'q' {
-        return Act::Quit;
-    }
     if mods & (CTRL | SHIFT) == CTRL | SHIFT && mods & (ALT | CMD) == 0 {
+        match (ch as u8).to_ascii_lowercase() {
+            b'c' => return Act::Copy,
+            b'v' => return Act::Paste,
+            _ => {}
+        }
+    }
+    if mods & ALT != 0 && mods & (CTRL | CMD) == 0 {
         match (ch as u8).to_ascii_lowercase() {
             b'q' => return Act::Quit,
             b'n' => return Act::NewWindow,
-            b'c' => return Act::Copy,
-            b'v' => return Act::Paste,
             b'=' | b'+' => return Act::Font(1.0),
             b'-' => return Act::Font(-1.0),
             b']' => return Act::Gamma(-0.05),
@@ -278,7 +280,8 @@ mod tests {
         assert_eq!(bytes(key(b'x' as u16, CMD, &m, 0x7f)), b"\x1bx");
         assert_eq!(bytes(key(b'c' as u16, CMD, &m, 0x7f)), b"\x1bc");
         assert_eq!(bytes(key(b'v' as u16, CMD, &m, 0x7f)), b"\x1bv");
-        assert!(matches!(key(b'q' as u16, CMD, &m, 0x7f), Act::Quit));
+        assert_eq!(bytes(key(b'p' as u16, CMD, &m, 0x7f)), b"\x1bp");
+        assert_eq!(bytes(key(b'q' as u16, CMD, &m, 0x7f)), b"\x1bq");
     }
 
     #[test]
@@ -287,6 +290,19 @@ mod tests {
         assert!(matches!(key(b'c' as u16, CTRL | SHIFT, &m, 0x7f), Act::Copy));
         assert!(matches!(key(b'v' as u16, CTRL | SHIFT, &m, 0x7f), Act::Paste));
         assert_eq!(bytes(key(b'c' as u16, CTRL | SHIFT | CMD, &m, 0x7f)), b"\x1b\x03");
+    }
+
+    #[test]
+    fn trm_controls_use_alt() {
+        let m = Modes::default();
+        assert!(matches!(key(b'q' as u16, ALT, &m, 0x7f), Act::Quit));
+        assert!(matches!(key(b'n' as u16, ALT, &m, 0x7f), Act::NewWindow));
+        assert!(matches!(key(b'p' as u16, ALT, &m, 0x7f), Act::Phosphor));
+        assert!(matches!(key(b'=' as u16, ALT, &m, 0x7f), Act::Font(1.0)));
+        assert!(matches!(key(b'-' as u16, ALT, &m, 0x7f), Act::Font(-1.0)));
+        assert!(matches!(key(b']' as u16, ALT, &m, 0x7f), Act::Gamma(-0.05)));
+        assert!(matches!(key(b'[' as u16, ALT, &m, 0x7f), Act::Gamma(0.05)));
+        assert_eq!(bytes(key(b'n' as u16, CMD, &m, 0x7f)), b"\x1bn");
     }
 
     #[test]
