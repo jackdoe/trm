@@ -2,7 +2,7 @@ APP := Trm.app
 
 all: $(APP)
 
-target/release/trm: Cargo.toml $(wildcard src/*.rs)
+target/release/trm: Cargo.toml $(wildcard src/*.rs src/*/*.rs font/*.ttf) Cargo.lock
 	cargo build --release
 
 target/trm.icns:

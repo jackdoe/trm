@@ -137,7 +137,8 @@ impl Font {
         let Some((off, _end)) = self.glyf_range(gi) else { return };
         let d = self.data;
         let Some(ncont) = rdi16(d, off) else { return };
-        if ncont >= 0 {
+        if ncont == 0 { return }
+        if ncont > 0 {
             self.simple_glyph(off, ncont as usize, t, r);
             return;
         }

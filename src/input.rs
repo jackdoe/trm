@@ -8,14 +8,17 @@ pub const CMD: u64 = 1 << 20;
 pub const DOWN: u8 = 0;
 pub const DRAG: u8 = 1;
 pub const UP: u8 = 2;
+pub const MOVE: u8 = 3;
 pub const WHEEL_UP: i64 = 64;
 pub const WHEEL_DOWN: i64 = 65;
 
 pub enum Act {
     Write(Vec<u8>),
+    SelectAll,
     Copy,
     Paste,
     Font(f64),
+    ResetFont,
     Gamma(f64),
     Phosphor,
     NewWindow,
@@ -32,53 +35,82 @@ fn write(s: String) -> Act {
     Act::Write(s.into_bytes())
 }
 
-fn letter_key(l: char, mods: u64, app_mode: bool) -> Act {
-    match mod_code(mods) {
-        1 => write(format!("\x1b{}{}", if app_mode { 'O' } else { '[' }, l)),
-        mc => write(format!("\x1b[1;{}{}", mc, l)),
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    Press,
+    Repeat,
+    Release,
+}
+
+fn command(ch: u32, shifted: u32, mods: u64, event: Event) -> Act {
+    if event == Event::Release || mods & (ALT | CTRL) != 0 { return Act::Eat }
+    let c = if mods & SHIFT != 0 { shifted } else { ch };
+    let Some(c) = char::from_u32(c) else { return Act::Eat };
+    match c.to_ascii_lowercase() {
+        '+' | '=' => Act::Font(1.0),
+        _ if mods & SHIFT != 0 => Act::Eat,
+        '-' => Act::Font(-1.0),
+        ']' => Act::Gamma(-0.05),
+        '[' => Act::Gamma(0.05),
+        _ if event == Event::Repeat => Act::Eat,
+        'a' => Act::SelectAll,
+        'c' => Act::Copy,
+        'v' => Act::Paste,
+        '0' => Act::ResetFont,
+        'p' => Act::Phosphor,
+        'n' => Act::NewWindow,
+        'w' | 'q' => Act::Quit,
+        _ => Act::Eat,
     }
 }
 
-fn tilde_key(code: u32, mods: u64) -> Act {
-    match mod_code(mods) {
-        1 => write(format!("\x1b[{}~", code)),
-        mc => write(format!("\x1b[{};{}~", code, mc)),
-    }
-}
-
-pub fn key(ch: u16, mut mods: u64, m: &Modes, erase: u8) -> Act {
-    if mods & (CTRL | SHIFT) == CTRL | SHIFT && mods & (ALT | CMD) == 0 {
-        match (ch as u8).to_ascii_lowercase() {
-            b'c' => return Act::Copy,
-            b'v' => return Act::Paste,
-            _ => {}
+pub fn key(ch: u32, shifted: u32, mods: u64, event: Event, m: &Modes, erase: u8) -> Act {
+    use vt::Keyboard;
+    if mods & CMD != 0 { return command(ch, shifted, mods, event) }
+    let release = event == Event::Release;
+    let extended = m.keys.enabled(Keyboard::DISAMBIGUATE);
+    let kind = if m.keys.enabled(Keyboard::EVENTS) {
+        match event { Event::Press => "", Event::Repeat => ":2", Event::Release => ":3" }
+    } else if release {
+        return Act::Eat
+    } else {
+        ""
+    };
+    let code = mod_code(mods);
+    let modified = code != 1 || !kind.is_empty();
+    let function = |number: u32, last: char, app: bool| {
+        if modified {
+            write(format!("\x1b[{number};{code}{kind}{last}"))
+        } else if last == '~' {
+            write(format!("\x1b[{number}~"))
+        } else {
+            write(format!("\x1b{}{last}", if app && !extended { 'O' } else { '[' }))
         }
-    }
-    if mods & ALT != 0 && mods & (CTRL | CMD) == 0 {
-        match (ch as u8).to_ascii_lowercase() {
-            b'q' => return Act::Quit,
-            b'n' => return Act::NewWindow,
-            b'=' | b'+' => return Act::Font(1.0),
-            b'-' => return Act::Font(-1.0),
-            b']' => return Act::Gamma(-0.05),
-            b'[' => return Act::Gamma(0.05),
-            b'p' => return Act::Phosphor,
-            _ => {}
-        }
-    }
-    if mods & CMD != 0 {
-        mods = mods & !CMD | ALT;
-    }
+    };
     match ch {
-        0xf700..=0xf703 => letter_key(['A', 'B', 'D', 'C'][(ch - 0xf700) as usize], mods, m.ckm),
-        0xf729 => letter_key('H', mods, m.ckm),
-        0xf72b => letter_key('F', mods, m.ckm),
-        0xf704..=0xf707 => letter_key(['P', 'Q', 'R', 'S'][(ch - 0xf704) as usize], mods, true),
-        0xf708..=0xf70f => tilde_key([15, 17, 18, 19, 20, 21, 23, 24][(ch - 0xf708) as usize], mods),
-        0xf728 => tilde_key(3, mods),
-        0xf72c => tilde_key(5, mods),
-        0xf72d => tilde_key(6, mods),
+        0xf700..=0xf703 => function(1, ['A', 'B', 'D', 'C'][(ch - 0xf700) as usize], m.ckm),
+        0xf729 => function(1, 'H', m.ckm),
+        0xf72b => function(1, 'F', m.ckm),
+        0xf706 if extended => function(13, '~', false),
+        0xf704..=0xf707 => function(1, ['P', 'Q', 'R', 'S'][(ch - 0xf704) as usize], true),
+        0xf708..=0xf70f => function([15, 17, 18, 19, 20, 21, 23, 24][(ch - 0xf708) as usize], '~', false),
+        0xf727 => function(2, '~', false),
+        0xf728 => function(3, '~', false),
+        0xf72c => function(5, '~', false),
+        0xf72d => function(6, '~', false),
         0xf710..=0xf8ff => Act::Eat,
+        9 | 13 | 127 if release => Act::Eat,
+        _ if extended && (ch == 27 || (code > 1 && matches!(ch, 9 | 13 | 127)) || mods & (ALT | CTRL) != 0) => {
+            if ch == 0 { return Act::Eat }
+            let mut s = format!("\x1b[{ch}");
+            if m.keys.enabled(Keyboard::ALTERNATES) && mods & SHIFT != 0 && shifted != ch && shifted >= 32 && shifted != 127 {
+                s.push_str(&format!(":{shifted}"));
+            }
+            if modified { s.push_str(&format!(";{code}{kind}")) }
+            s.push('u');
+            write(s)
+        }
+        _ if release => Act::Eat,
         0x0d => Act::Write(if mods & ALT != 0 { b"\x1b\r".into() } else { b"\r".into() }),
         0x09 if mods & SHIFT != 0 => Act::Write(b"\x1b[Z".into()),
         0x09 => Act::Write(b"\t".into()),
@@ -88,7 +120,7 @@ pub fn key(ch: u16, mut mods: u64, m: &Modes, erase: u8) -> Act {
         0x1b if mods & ALT != 0 => Act::Write(b"\x1b\x1b".into()),
         0x1b => Act::Write(b"\x1b".into()),
         _ if mods & CTRL != 0 => {
-            let b = match ch as u8 {
+            let b = match u8::try_from(ch).unwrap_or(0) {
                 b' ' | b'@' | b'2' => 0,
                 c @ (b'a'..=b'z' | b'A'..=b'Z' | b'[' | b'\\' | b']' | b'^' | b'_') => c & 0x1f,
                 b'/' => 0x1f,
@@ -99,7 +131,7 @@ pub fn key(ch: u16, mut mods: u64, m: &Modes, erase: u8) -> Act {
         }
         _ if mods & ALT != 0 && ch >= 0x20 => {
             let mut buf = vec![0x1b];
-            vt::encode_utf8(ch as u32, &mut buf);
+            vt::encode_utf8(shifted, &mut buf);
             Act::Write(buf)
         }
         _ => Act::Pass,
@@ -148,32 +180,21 @@ pub fn drop_paths<I: IntoIterator<Item = String>>(paths: I, bracketed: bool) -> 
         })
         .collect::<Vec<_>>()
         .join(" ");
-    let mut out = Vec::new();
-    if bracketed { out.extend(b"\x1b[200~") }
-    out.extend(joined.as_bytes());
-    out.push(b' ');
-    if bracketed { out.extend(b"\x1b[201~") }
-    out
+    clean_paste(format!("{joined} ").as_bytes(), bracketed)
 }
 
 pub fn mouse_report(btn: i64, kind: u8, mods: u64, gx: usize, gy: usize, m: &Modes) -> Option<Vec<u8>> {
-    if !m.sgr_mouse { return None }
+    if !m.reporting() { return None }
     let mut b = btn;
     if mods & SHIFT != 0 { b += 4 }
     if mods & ALT != 0 { b += 8 }
     if mods & CTRL != 0 { b += 16 }
-    if kind == DRAG {
-        if m.mouse < 1002 { return None }
+    if kind == DRAG || kind == MOVE {
+        if m.mouse < 1002 || (kind == MOVE && m.mouse != 1003) { return None }
         b += 32;
     }
     let fin = if kind == UP { 'm' } else { 'M' };
     Some(format!("\x1b[<{};{};{}{}", b, gx + 1, gy + 1, fin).into_bytes())
-}
-
-pub fn cell(px: f64, py: f64, scale: usize, pad: usize, cw: usize, ch: usize, cols: usize, rows: usize) -> (usize, usize) {
-    let gx = ((px * scale as f64) as usize).saturating_sub(pad);
-    let gy = ((py * scale as f64) as usize).saturating_sub(pad);
-    ((gx / cw).min(cols - 1), (gy / ch).min(rows - 1))
 }
 
 #[derive(Default)]
@@ -234,11 +255,16 @@ impl Sel {
             let x0 = if id == al { ac.min(line.cells.len() - 1) } else { 0 };
             let x1 = if id == bl { bc.min(line.cells.len() - 1) } else { line.cells.len() - 1 };
             let mut keep = out.len();
-            for c in &line.cells[x0..=x1] {
+            let x0 = if line.cells[x0].attr & vt::TAIL != 0 { x0.saturating_sub(1) } else { x0 };
+            for (i, c) in line.cells[x0..=x1].iter().enumerate() {
                 if c.attr & vt::TAIL != 0 { continue }
                 let cp = if c.cp == 0 { b' ' as u32 } else { c.cp };
-                vt::encode_utf8(cp, &mut out);
-                if cp != b' ' as u32 { keep = out.len() }
+                if let Some(text) = line.cluster(x0 + i) {
+                    out.extend(text.as_bytes());
+                } else {
+                    vt::encode_utf8(cp, &mut out);
+                }
+                if cp != b' ' as u32 || (line.wrapped && c.cp != 0 && id != bl) { keep = out.len() }
             }
             out.truncate(keep);
             if id != bl && !line.wrapped { out.push(b'\n') }
@@ -248,87 +274,4 @@ impl Sel {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn bytes(a: Act) -> Vec<u8> {
-        match a {
-            Act::Write(b) => b,
-            _ => panic!("expected write"),
-        }
-    }
-
-    #[test]
-    fn paste_hygiene() {
-        assert_eq!(clean_paste(b"ab\x1b[201~cd", false), b"ab[201~cd");
-        assert_eq!(clean_paste(b"a\xc2\x9b0;1mb", false), b"a0;1mb");
-        assert_eq!(clean_paste(b"a\r\nb\nc\td", false), b"a\rb\rc\td");
-        assert_eq!(clean_paste(b"x", true), b"\x1b[200~x\x1b[201~");
-        assert_eq!(clean_paste(b"\xc2\xa9", false), b"\xc2\xa9");
-    }
-
-    #[test]
-    fn quoting() {
-        assert_eq!(shell_quote("/usr/bin/cc"), "/usr/bin/cc");
-        assert_eq!(shell_quote("/tmp/my file.txt"), "'/tmp/my file.txt'");
-        assert_eq!(shell_quote("/a/it's"), "'/a/it'\\''s'");
-    }
-
-    #[test]
-    fn command_is_meta() {
-        let m = Modes::default();
-        assert_eq!(bytes(key(b'x' as u16, CMD, &m, 0x7f)), b"\x1bx");
-        assert_eq!(bytes(key(b'c' as u16, CMD, &m, 0x7f)), b"\x1bc");
-        assert_eq!(bytes(key(b'v' as u16, CMD, &m, 0x7f)), b"\x1bv");
-        assert_eq!(bytes(key(b'p' as u16, CMD, &m, 0x7f)), b"\x1bp");
-        assert_eq!(bytes(key(b'q' as u16, CMD, &m, 0x7f)), b"\x1bq");
-    }
-
-    #[test]
-    fn copy_paste_shortcuts() {
-        let m = Modes::default();
-        assert!(matches!(key(b'c' as u16, CTRL | SHIFT, &m, 0x7f), Act::Copy));
-        assert!(matches!(key(b'v' as u16, CTRL | SHIFT, &m, 0x7f), Act::Paste));
-        assert_eq!(bytes(key(b'c' as u16, CTRL | SHIFT | CMD, &m, 0x7f)), b"\x1b\x03");
-    }
-
-    #[test]
-    fn trm_controls_use_alt() {
-        let m = Modes::default();
-        assert!(matches!(key(b'q' as u16, ALT, &m, 0x7f), Act::Quit));
-        assert!(matches!(key(b'n' as u16, ALT, &m, 0x7f), Act::NewWindow));
-        assert!(matches!(key(b'p' as u16, ALT, &m, 0x7f), Act::Phosphor));
-        assert!(matches!(key(b'=' as u16, ALT, &m, 0x7f), Act::Font(1.0)));
-        assert!(matches!(key(b'-' as u16, ALT, &m, 0x7f), Act::Font(-1.0)));
-        assert!(matches!(key(b']' as u16, ALT, &m, 0x7f), Act::Gamma(-0.05)));
-        assert!(matches!(key(b'[' as u16, ALT, &m, 0x7f), Act::Gamma(0.05)));
-        assert_eq!(bytes(key(b'n' as u16, CMD, &m, 0x7f)), b"\x1bn");
-    }
-
-    #[test]
-    fn drop_security() {
-        assert_eq!(drop_paths(["/bin/ls".into()], false), b"/bin/ls ");
-        // shell metacharacters are inert (single-quoted)
-        assert_eq!(drop_paths(["/t/$(reboot);x".into()], false), b"'/t/$(reboot);x' ");
-        // a newline in a filename must NOT survive as CR/LF (no line submission)
-        let evil = drop_paths(["a\nrm -rf ~".into()], false);
-        assert!(!evil.contains(&b'\n') && !evil.contains(&b'\r'));
-        assert_eq!(evil, "'arm -rf ~' ".as_bytes());
-        // bracketed wrapping when paste mode is on
-        assert_eq!(drop_paths(["/a".into()], true), b"\x1b[200~/a \x1b[201~");
-    }
-
-    #[test]
-    fn selection_text() {
-        let mut t = Term::new(10, 3, 10, 0xffffff, 0);
-        t.feed(b"hello \r\nworld");
-        let mut s = Sel::default();
-        s.begin(&t, t.line_id(0), 0, 1);
-        s.drag(&t, t.line_id(1), 4);
-        s.finish(t.line_id(1), 4);
-        assert_eq!(s.text(&t).unwrap(), b"hello\nworld");
-        let mut s = Sel::default();
-        s.begin(&t, t.line_id(1), 2, 2);
-        assert_eq!(s.text(&t).unwrap(), b"world");
-    }
-}
+mod tests;

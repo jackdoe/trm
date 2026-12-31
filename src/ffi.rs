@@ -64,10 +64,11 @@ pub const TIOCSWINSZ: u64 = 0x80087467;
 pub const TIOCSCTTY: u64 = 0x20007461;
 pub const O_RDWR: c_int = 2;
 pub const O_NOCTTY: c_int = 0x20000;
+pub const F_SETFD: c_int = 2;
+pub const FD_CLOEXEC: c_int = 1;
+pub const O_CLOEXEC: c_int = 0x01000000;
 pub const F_SETFL: c_int = 4;
 pub const O_NONBLOCK: c_int = 4;
-pub const EAGAIN: c_int = 35;
-pub const EINTR: c_int = 4;
 pub const SIGCHLD: c_int = 20;
 pub const SIGPIPE: c_int = 13;
 pub const SIG_IGN: usize = 1;
@@ -113,6 +114,7 @@ extern "C" {
 extern "C" {
     pub static NSPasteboardTypeString: Id;
     pub static NSPasteboardTypeFileURL: Id;
+    pub static NSDeviceRGBColorSpace: Id;
     pub static NSFontAttributeName: Id;
     pub static NSForegroundColorAttributeName: Id;
 }
@@ -154,6 +156,8 @@ extern "C" {
     pub fn IOSurfaceCreate(props: *const c_void) -> *mut c_void;
     pub fn IOSurfaceGetBaseAddress(s: *mut c_void) -> *mut c_void;
     pub fn IOSurfaceGetBytesPerRow(s: *mut c_void) -> usize;
+    pub fn IOSurfaceIsInUse(s: *mut c_void) -> bool;
+    pub fn IOSurfaceGetAllocSize(s: *mut c_void) -> usize;
     pub fn IOSurfaceLock(s: *mut c_void, opts: u32, seed: *mut u32) -> i32;
     pub fn IOSurfaceUnlock(s: *mut c_void, opts: u32, seed: *mut u32) -> i32;
     pub static kIOSurfaceWidth: Id;
@@ -162,8 +166,6 @@ extern "C" {
     pub static kIOSurfacePixelFormat: Id;
 }
 
-// Private LaunchServices SPI: renames this process in the Dock and cmd+tab
-// switcher at runtime (same mechanism Chromium uses for its helper processes).
 #[link(name = "CoreServices", kind = "framework")]
 extern "C" {
     pub fn _LSGetCurrentApplicationASN() -> Id;
@@ -175,32 +177,18 @@ extern "C" {
     pub fn posix_openpt(flags: c_int) -> c_int;
     pub fn grantpt(fd: c_int) -> c_int;
     pub fn unlockpt(fd: c_int) -> c_int;
-    pub fn ptsname(fd: c_int) -> *mut c_char;
+    pub fn ptsname_r(fd: c_int, buf: *mut c_char, len: usize) -> c_int;
     pub fn open(path: *const c_char, flags: c_int, ...) -> c_int;
-    pub fn close(fd: c_int) -> c_int;
-    pub fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize;
-    pub fn write(fd: c_int, buf: *const c_void, n: usize) -> isize;
     pub fn ioctl(fd: c_int, req: u64, ...) -> c_int;
     pub fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
-    pub fn fork() -> c_int;
     pub fn setsid() -> c_int;
-    pub fn dup2(from: c_int, to: c_int) -> c_int;
-    pub fn execve(path: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int;
-    pub fn _exit(code: c_int) -> !;
     pub fn signal(sig: c_int, handler: usize) -> usize;
     pub fn getuid() -> u32;
     pub fn getpwuid(uid: u32) -> *mut Passwd;
     pub fn tcgetpgrp(fd: c_int) -> c_int;
     pub fn tcgetattr(fd: c_int, t: *mut Termios) -> c_int;
-    #[cfg(test)]
-    pub fn tcsetattr(fd: c_int, action: c_int, t: *const Termios) -> c_int;
     pub fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *mut c_void, buffersize: c_int) -> c_int;
     pub fn sysctl(name: *mut c_int, namelen: u32, oldp: *mut c_void, oldlenp: *mut usize, newp: *mut c_void, newlen: usize) -> c_int;
-    pub fn __error() -> *mut c_int;
-}
-
-pub fn errno() -> c_int {
-    unsafe { *__error() }
 }
 
 #[macro_export]

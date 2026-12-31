@@ -2,7 +2,17 @@ use crate::font::{self, Font};
 use crate::vt::{self, Span, Term};
 use std::collections::HashMap;
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Tile {
+    cp: u32,
+    fg: u32,
+    bg: u32,
+    wide: bool,
+    bold: bool,
+}
+
 pub struct Atlas {
+    tiles: HashMap<Tile, Vec<u32>>,
     pub cw: usize,
     pub ch: usize,
     pub base: usize,
@@ -10,6 +20,7 @@ pub struct Atlas {
     font: Font,
     ascii: [u16; 95],
     glyphs: Vec<Option<Vec<u8>>>,
+    fallback: [HashMap<String, Vec<u8>>; 2],
     proc: HashMap<(u32, bool), Vec<u8>>,
 }
 
@@ -17,27 +28,42 @@ const HOLLOW: u32 = 0;
 const OUTLINE: u32 = 1;
 pub const PHOSPHORS: [(f32, f32, f32); 3] = [(255.0, 176.0, 0.0), (51.0, 255.0, 51.0), (255.0, 255.0, 255.0)];
 
-fn luma(rgb: u32) -> f32 {
-    ((rgb >> 16 & 255) * 54 + (rgb >> 8 & 255) * 183 + (rgb & 255) * 19) as f32 / 65280.0
+fn luma(rgb: u32) -> u32 {
+    (rgb >> 16 & 255) * 54 + (rgb >> 8 & 255) * 183 + (rgb & 255) * 19
 }
 
 fn tint(p: (f32, f32, f32), l: f32) -> u32 {
     ((p.0 * l) as u32) << 16 | ((p.1 * l) as u32) << 8 | (p.2 * l) as u32
 }
 
-fn luts(gamma: f32, phosphor: usize) -> ([u32; 256], [u32; 256]) {
-    let p = PHOSPHORS[phosphor % PHOSPHORS.len()];
-    (
-        std::array::from_fn(|i| {
-            let l = i as f32 / 255.0;
-            tint(p, if l < 0.02 { l } else { l.powf(gamma) })
-        }),
-        std::array::from_fn(|i| tint(p, (i as f32 / 255.0).powf(1.3))),
-    )
+pub const COLOR: usize = PHOSPHORS.len();
+
+pub struct Palette {
+    fg: [u32; 256],
+    bg: [u32; 256],
+    color: bool,
 }
 
-fn glow(lut: &[u32; 256], rgb: u32) -> u32 {
-    lut[(luma(rgb) * 255.0 + 0.5) as usize]
+impl Palette {
+    pub fn new(gamma: f32, phosphor: usize) -> Self {
+        let p = PHOSPHORS.get(phosphor).copied().unwrap_or(PHOSPHORS[2]);
+        Self {
+            fg: std::array::from_fn(|i| {
+                let l = i as f32 / 255.0;
+                tint(p, if l < 0.02 { l } else { l.powf(gamma) })
+            }),
+            bg: std::array::from_fn(|i| tint(p, (i as f32 / 255.0).powf(1.3))),
+            color: phosphor == COLOR,
+        }
+    }
+
+    fn map(&self, lut: &[u32; 256], rgb: u32) -> u32 {
+        if self.color { return rgb }
+        lut[((luma(rgb) + 128) >> 8) as usize]
+    }
+
+    fn foreground(&self, rgb: u32) -> u32 { self.map(&self.fg, rgb) }
+    fn background(&self, rgb: u32) -> u32 { self.map(&self.bg, rgb) }
 }
 
 fn is_proc(cp: u32) -> bool {
@@ -58,8 +84,10 @@ impl Atlas {
         let base = (asc + gap / 2.0).round() as usize;
         let ascii: [u16; 95] = std::array::from_fn(|i| font.glyph_index(i as u32 + 0x20));
         let glyphs = vec![None; font.num_glyphs as usize];
-        Atlas { cw, ch, base, px_em, font, ascii, glyphs, proc: HashMap::new() }
+        Atlas { tiles: HashMap::new(), cw, ch, base, px_em, font, ascii, glyphs, fallback: Default::default(), proc: HashMap::new() }
     }
+
+    pub fn pad(&self) -> usize { (self.cw / 3).max(2) }
 
     fn ensure(&mut self, cp: u32) -> u16 {
         let gi = if (0x20..0x7f).contains(&cp) {
@@ -77,8 +105,49 @@ impl Atlas {
         gi
     }
 
-    fn glyph(&self, gi: u16) -> &[u8] {
-        self.glyphs[gi as usize].as_deref().unwrap_or(&[])
+    fn tile(&mut self, key: Tile, lt: i64) -> &[u32] {
+        if !self.tiles.contains_key(&key) {
+            let w = if key.wide { self.cw * 2 } else { self.cw };
+            let capacity = (8_388_608 / (self.cw * self.ch * 8)).clamp(1, 2048);
+            if self.tiles.len() >= capacity { self.tiles.clear() }
+            let mut px = vec![0xff00_0000 | key.bg; w * self.ch];
+            let cov = if is_proc(key.cp) {
+                self.proc_cached(key.cp, key.wide, lt)
+            } else {
+                let gi = if key.wide { 0 } else { self.ensure(key.cp) };
+                if gi != 0 {
+                    self.glyphs[gi as usize].as_deref().unwrap()
+                } else {
+                    let mut buf = [0; 4];
+                    let text = char::from_u32(key.cp).unwrap_or('�').encode_utf8(&mut buf);
+                    self.missing(text, key.wide, lt)
+                }
+            };
+            for (p, &a) in px.iter_mut().zip(cov) { blend(p, key.fg, a as u32) }
+            if key.bold {
+                for (line, mask) in px.chunks_exact_mut(w).zip(cov.chunks_exact(w)) {
+                    for (p, &a) in line[1..].iter_mut().zip(mask) { blend(p, key.fg, a as u32) }
+                }
+            }
+            self.tiles.insert(key, px);
+        }
+        &self.tiles[&key]
+    }
+
+    fn missing(&mut self, text: &str, wide: bool, lt: i64) -> &[u8] {
+        let w = if wide { self.cw * 2 } else { self.cw };
+        let cache = &mut self.fallback[wide as usize];
+        if !cache.contains_key(text) {
+            let capacity = (4_194_304 / (w * self.ch)).clamp(1, 2048);
+            if cache.len() >= capacity { cache.clear() }
+            let mask = crate::fallback::glyph(text, w, self.ch).unwrap_or_default();
+            cache.insert(text.to_string(), mask);
+        }
+        if self.fallback[wide as usize][text].is_empty() {
+            self.proc_cached(HOLLOW, wide, lt)
+        } else {
+            &self.fallback[wide as usize][text]
+        }
     }
 
     fn proc_cached(&mut self, cp: u32, wide: bool, lt: i64) -> &[u8] {
@@ -332,19 +401,23 @@ impl Fb<'_> {
         self.fill_at(self.ox + x0, self.oy + y0, w, h, c);
     }
 
-    fn blend_cov(&mut self, x0: usize, y0: usize, cov: &[u8], cw: usize, chh: usize, fg: u32, shift: usize) {
-        let xs = self.ox + x0 + shift;
-        if xs >= self.w { return }
-        let w = cw.min(self.w - xs);
-        for y in 0..chh {
-            let fy = self.oy + y0 + y;
-            if fy >= self.h { break }
-            let row = fy * self.stride + xs;
-            for (d, &a) in self.px[row..row + w].iter_mut().zip(&cov[y * cw..y * cw + w]) {
-                blend(d, fg, a as u32);
-            }
+    fn blit<T>(&mut self, x: usize, y: usize, cw: usize, src: &[T], mut paint: impl FnMut(&mut [u32], &[T])) {
+        let x = self.ox + x;
+        let y = self.oy + y;
+        if x >= self.w || y >= self.h { return }
+        let w = cw.min(self.w - x);
+        for (dy, row) in src.chunks_exact(cw).take(self.h - y).enumerate() {
+            let start = (y + dy) * self.stride + x;
+            paint(&mut self.px[start..start + w], &row[..w]);
         }
     }
+
+    fn mask(&mut self, x: usize, y: usize, cw: usize, cov: &[u8], fg: u32) {
+        self.blit(x, y, cw, cov, |dst, alpha| {
+            for (p, &a) in dst.iter_mut().zip(alpha) { blend(p, fg, a as u32) }
+        })
+    }
+
 }
 
 fn sel_contains(sel: &Span, id: u64, x: usize) -> bool {
@@ -352,36 +425,41 @@ fn sel_contains(sel: &Span, id: u64, x: usize) -> bool {
     (id > al || (id == al && x >= ac)) && (id < bl || (id == bl && x <= bc))
 }
 
-pub fn frame(t: &mut Term, atlas: &mut Atlas, fb: &mut Fb, sel: &Span, focused: bool, gamma: f32, phosphor: usize, drawn: &mut Vec<bool>) -> bool {
+pub fn frame(t: &mut Term, atlas: &mut Atlas, fb: &mut Fb, sel: &Span, focused: bool, palette: &Palette, surface: usize) {
     let (cw, ch) = (atlas.cw, atlas.ch);
     let lt = (ch as i64 / 14).max(1);
-    drawn.clear();
-    drawn.resize(t.rows, false);
-    let mut drew = t.all_dirty;
-    let (fg_lut, bg_lut) = luts(gamma, phosphor);
-    let def_bg = glow(&bg_lut, t.def_bg);
-    if t.all_dirty {
-        fb.fill_at(0, 0, fb.w, fb.oy, def_bg);
-        let bot = fb.oy + t.rows * ch;
-        fb.fill_at(0, bot, fb.w, fb.h.saturating_sub(bot), def_bg);
-    }
+    let def_bg = palette.background(t.def_bg);
     for d in 0..t.rows {
-        let live = d as i64 - t.view as i64;
-        let row_dirty = t.all_dirty || (live >= 0 && (live as usize) < t.rows && t.dirty[live as usize]);
-        if !row_dirty { continue }
-        drew = true;
-        drawn[d] = true;
+        if !t.take_row(d, surface) { continue }
+        if d == 0 { fb.fill_at(0, 0, fb.w, fb.oy, def_bg) }
+        if d + 1 == t.rows {
+            let bot = fb.oy + t.rows * ch;
+            fb.fill_at(0, bot, fb.w, fb.h.saturating_sub(bot), def_bg);
+        }
         let id = t.line_id(d);
         let line = t.line_at(id);
+        let cells = line.map_or(&[][..], |l| l.cells.as_slice());
         let cursor_row = t.view == 0 && d == t.y && t.modes.tcem;
         let py = d * ch;
         fb.fill_at(0, fb.oy + py, fb.ox, ch, def_bg);
         let mut x = 0;
         while x < t.cols {
-            let c = line
-                .and_then(|l| l.cells.get(x))
-                .copied()
-                .unwrap_or(vt::Cell { cp: 0, fg: t.def_fg, bg: t.def_bg, attr: 0 });
+            let Some(&c) = cells.get(x) else {
+                fb.fill(x * cw, py, (t.cols - x) * cw, ch, def_bg);
+                break;
+            };
+            let cursor = cursor_row && x == t.x;
+            if !cursor && sel.is_none() && c.attr == 0 && matches!(c.cp, 0 | 32) {
+                let start = x;
+                x += 1;
+                while x < cells.len().min(t.cols) && !(cursor_row && x == t.x) {
+                    let next = cells[x];
+                    if next.attr != 0 || !matches!(next.cp, 0 | 32) || next.bg != c.bg { break }
+                    x += 1;
+                }
+                fb.fill(start * cw, py, (x - start) * cw, ch, palette.background(c.bg));
+                continue;
+            }
             if c.attr & vt::TAIL != 0 { x += 1; continue }
             let wide = c.attr & vt::WIDE != 0 && x + 1 < t.cols;
             let cell_w = if wide { cw * 2 } else { cw };
@@ -389,31 +467,24 @@ pub fn frame(t: &mut Term, atlas: &mut Atlas, fb: &mut Fb, sel: &Span, focused: 
             let (mut fg, mut bg) = (c.fg, c.bg);
             if c.attr & vt::REV != 0 { std::mem::swap(&mut fg, &mut bg) }
             if c.attr & vt::FAINT != 0 { fg = fg >> 1 & 0x7f7f7f }
-            if sel_contains(sel, id, x) {
+            if sel_contains(sel, id, x) || (wide && sel_contains(sel, id, x + 1)) {
                 fg = 0x000000;
                 bg = 0xffffff;
             }
-            let cursor = cursor_row && x == t.x;
-            if cursor && focused { std::mem::swap(&mut fg, &mut bg) }
-            let (fg, bg) = (glow(&fg_lut, fg), glow(&bg_lut, bg));
-            fb.fill(px, py, cell_w, ch, bg);
-            if c.cp != 0 && c.cp != b' ' as u32 {
-                if is_proc(c.cp) {
-                    let g = atlas.proc_cached(c.cp, wide, lt);
-                    fb.blend_cov(px, py, g, cell_w, ch, fg, 0);
-                } else {
-                    let gi = if wide { 0 } else { atlas.ensure(c.cp) };
-                    if gi != 0 {
-                        let g = atlas.glyph(gi);
-                        fb.blend_cov(px, py, g, cw, ch, fg, 0);
-                        if c.attr & vt::BOLD != 0 {
-                            fb.blend_cov(px, py, g, cw, ch, fg, 1);
-                        }
-                    } else {
-                        let g = atlas.proc_cached(HOLLOW, wide, lt);
-                        fb.blend_cov(px, py, g, cell_w, ch, fg, 0);
-                    }
-                }
+            let cursor = cursor || (wide && cursor_row && x + 1 == t.x);
+            if cursor && focused && t.modes.cursor == vt::Cursor::Block {
+                if fg == bg { fg = t.def_fg; bg = t.def_bg }
+                std::mem::swap(&mut fg, &mut bg)
+            }
+            let (fg, bg) = (palette.foreground(fg), palette.background(bg));
+            if matches!(c.cp, 0 | 32) {
+                fb.fill(px, py, cell_w, ch, bg);
+            } else if let Some(text) = line.and_then(|l| l.cluster(x)) {
+                fb.fill(px, py, cell_w, ch, bg);
+                fb.mask(px, py, cell_w, atlas.missing(text, wide, lt), fg);
+            } else {
+                let key = Tile { cp: c.cp, fg, bg, wide, bold: c.attr & vt::BOLD != 0 && !is_proc(c.cp) };
+                fb.blit(px, py, cell_w, atlas.tile(key, lt), <[u32]>::copy_from_slice);
             }
             if c.attr & vt::UNDER != 0 {
                 let uy = (py + atlas.base + lt as usize).min(py + ch - lt as usize);
@@ -422,45 +493,25 @@ pub fn frame(t: &mut Term, atlas: &mut Atlas, fb: &mut Fb, sel: &Span, focused: 
             if c.attr & vt::STRIKE != 0 {
                 fb.fill(px, py + ch / 2 - lt as usize / 2, cell_w, lt as usize, fg);
             }
-            if cursor && !focused {
-                let g = atlas.proc_cached(OUTLINE, wide, lt);
-                let c = glow(&fg_lut, t.def_fg);
-                fb.blend_cov(px, py, g, cell_w, ch, c, 0);
+            if cursor {
+                let color = palette.foreground(t.def_fg);
+                let thickness = lt as usize;
+                match (focused, t.modes.cursor) {
+                    (false, _) => {
+                        let g = atlas.proc_cached(OUTLINE, wide, lt);
+                        fb.mask(px, py, cell_w, g, color);
+                    }
+                    (_, vt::Cursor::Underline) => fb.fill(px, py + ch - thickness, cell_w, thickness, color),
+                    (_, vt::Cursor::Bar) => fb.fill(px, py, thickness, ch, color),
+                    _ => {}
+                }
             }
             x += if wide { 2 } else { 1 };
         }
         let edge = t.cols * cw;
         if edge < fb.w { fb.fill(edge, py, fb.w - edge, ch, def_bg) }
     }
-    if t.all_dirty && t.rows * ch < fb.h {
-        fb.fill(0, t.rows * ch, fb.w, fb.h - t.rows * ch, def_bg);
-    }
-    t.dirty.fill(false);
-    t.all_dirty = false;
-    drew
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bench_full_frame() {
-        let mut atlas = Atlas::new(26.0);
-        let mut t = Term::new(200, 60, 100, 0xd4d4d4, 0x0e0e12);
-        for _ in 0..60 {
-            t.feed("│⠋⠙ hello ╭──────╮ wörld ✻ ▓▒░ 0123456789 ║═╗ ─┼─ │\r\n".as_bytes());
-        }
-        let (w, h) = (200 * atlas.cw + 20, 60 * atlas.ch + 20);
-        let mut px = vec![0u32; w * h];
-        let mut drawn = vec![];
-        let n = 200u32;
-        let start = std::time::Instant::now();
-        for _ in 0..n {
-            t.all_dirty = true;
-            let mut fb = Fb { px: &mut px, w, h, stride: w, ox: 10, oy: 10 };
-            frame(&mut t, &mut atlas, &mut fb, &None, true, 0.45, 0, &mut drawn);
-        }
-        println!("full frame: {:?}", start.elapsed() / n);
-    }
-}
+mod tests;

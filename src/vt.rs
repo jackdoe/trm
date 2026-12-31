@@ -1,3 +1,7 @@
+mod protocol;
+#[cfg(test)]
+mod tests;
+
 use std::collections::VecDeque;
 
 pub const BOLD: u32 = 1;
@@ -23,14 +27,99 @@ pub struct Cell {
     pub attr: u32,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Line {
     pub cells: Vec<Cell>,
     pub wrapped: bool,
+    clusters: Vec<(usize, String)>,
 }
 
-#[derive(Default, Clone, Copy)]
+impl Line {
+    fn new(cols: usize, blank: Cell) -> Self {
+        Self { cells: vec![blank; cols], ..Self::default() }
+    }
+
+    fn reset(&mut self, cols: usize, blank: Cell) {
+        self.cells.clear();
+        self.cells.resize(cols, blank);
+        self.wrapped = false;
+        self.clusters.clear();
+    }
+
+    pub fn cluster(&self, x: usize) -> Option<&str> {
+        self.clusters.iter().find(|(col, _)| *col == x).map(|(_, text)| text.as_str())
+    }
+
+    fn extend(&mut self, x: usize, next: char) {
+        if let Some((_, text)) = self.clusters.iter_mut().find(|(col, _)| *col == x) {
+            if text.len() + next.len_utf8() <= 64 { text.push(next) }
+        } else if self.clusters.len() < 128 {
+            let mut text = String::from(char::from_u32(self.cells[x].cp).unwrap_or('�'));
+            text.push(next);
+            self.clusters.push((x, text));
+        }
+    }
+
+    fn erase_clusters(&mut self, start: usize, end: usize) {
+        if !self.clusters.is_empty() { self.clusters.retain(|(x, _)| !(start..end).contains(x)) }
+    }
+
+    fn repair(&mut self, blank: Cell) {
+        for x in 0..self.cells.len() {
+            let attr = self.cells[x].attr;
+            if (attr & WIDE != 0 && self.cells.get(x + 1).is_none_or(|c| c.attr & TAIL == 0))
+                || (attr & TAIL != 0 && (x == 0 || self.cells[x - 1].attr & WIDE == 0)) {
+                self.cells[x] = blank;
+            }
+        }
+        self.clusters.retain(|(x, _)| self.cells.get(*x).is_some_and(|c| c.cp != 0));
+    }
+
+    fn shift(&mut self, start: usize, n: usize, insert: bool, blank: Cell) {
+        let end = self.cells.len();
+        if insert {
+            self.cells[start..].rotate_right(n);
+            self.cells[start..start + n].fill(blank);
+        } else {
+            self.cells[start..].rotate_left(n);
+            self.cells[end - n..].fill(blank);
+        }
+        self.clusters.retain_mut(|(x, _)| {
+            if *x < start { return true }
+            if insert { *x += n; *x < end }
+            else if *x >= start + n { *x -= n; true }
+            else { false }
+        });
+        self.repair(blank);
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Cursor {
+    #[default]
+    Block,
+    Underline,
+    Bar,
+}
+
+#[derive(Default)]
+pub struct Keyboard {
+    flags: u8,
+    stack: Vec<u8>,
+}
+
+impl Keyboard {
+    pub const DISAMBIGUATE: u8 = 1;
+    pub const EVENTS: u8 = 2;
+    pub const ALTERNATES: u8 = 4;
+    pub fn enabled(&self, flag: u8) -> bool { self.flags & flag != 0 }
+}
+
+#[derive(Default)]
 pub struct Modes {
+    pub keys: Keyboard,
+    pub cursor: Cursor,
+    pub alt_scroll: bool,
     pub ckm: bool,
     pub awm: bool,
     pub tcem: bool,
@@ -40,6 +129,16 @@ pub struct Modes {
     pub sync: bool,
     pub mouse: u32,
     pub sgr_mouse: bool,
+}
+
+impl Modes {
+    fn initial() -> Self {
+        Self { awm: true, tcem: true, alt_scroll: true, ..Self::default() }
+    }
+
+    pub fn reporting(&self) -> bool {
+        self.mouse != 0 && self.sgr_mouse
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -74,10 +173,10 @@ pub struct Term {
     pub alt: usize,
     pub sb: VecDeque<Line>,
     sb_cap: usize,
-    pub sb_base: u64,
+    sb_base: u64,
     pub view: usize,
-    pub dirty: Vec<bool>,
-    pub all_dirty: bool,
+    dirty: Vec<u8>,
+    other_keys: Keyboard,
     pub x: usize,
     pub y: usize,
     pub fg: u32,
@@ -108,51 +207,22 @@ pub struct Term {
     uneed: u8,
     uhave: u8,
     pub out: Vec<u8>,
-    pub title: Option<String>,
     pub clip: Option<Vec<u8>>,
-}
-
-const OSC_MAX: usize = 1_500_000;
-
-fn b64_decode(s: &[u8]) -> Option<Vec<u8>> {
-    fn v(b: u8) -> Option<u32> {
-        match b {
-            b'A'..=b'Z' => Some((b - b'A') as u32),
-            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
-            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-    let s = s.strip_suffix(b"==").or_else(|| s.strip_suffix(b"=")).unwrap_or(s);
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
-    let mut acc = 0u32;
-    let mut bits = 0u32;
-    for &b in s {
-        acc = acc << 6 | v(b)?;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    Some(out)
 }
 
 const ZERO_W: &[(u32, u32)] = &[
     (0x300, 0x36f), (0x483, 0x489), (0x591, 0x5c7), (0x610, 0x61a), (0x64b, 0x65f),
     (0x670, 0x670), (0x6d6, 0x6dc), (0x6df, 0x6e4), (0x816, 0x82d), (0x900, 0x902),
     (0x93c, 0x93c), (0x941, 0x948), (0x1ab0, 0x1aff), (0x1dc0, 0x1dff), (0x200b, 0x200f),
-    (0x202a, 0x202e), (0x2060, 0x2064), (0x20d0, 0x20ff), (0xfe00, 0xfe0f),
-    (0xfe20, 0xfe2f), (0xfeff, 0xfeff), (0xe0100, 0xe01ef),
+    (0x202a, 0x202e), (0x2060, 0x206f), (0x20d0, 0x20ff), (0xfe00, 0xfe0f),
+    (0xfe20, 0xfe2f), (0xfeff, 0xfeff), (0x1f3fb, 0x1f3ff), (0xe0020, 0xe007f), (0xe0100, 0xe01ef),
 ];
 
 const WIDE_W: &[(u32, u32)] = &[
     (0x1100, 0x115f), (0x2329, 0x232a), (0x2e80, 0x303e), (0x3041, 0x33ff),
     (0x3400, 0x4dbf), (0x4e00, 0x9fff), (0xa000, 0xa4cf), (0xa960, 0xa97f),
     (0xac00, 0xd7a3), (0xf900, 0xfaff), (0xfe10, 0xfe19), (0xfe30, 0xfe6f),
-    (0xff00, 0xff60), (0xffe0, 0xffe6), (0x1f300, 0x1f64f), (0x1f680, 0x1f6ff),
+    (0xff00, 0xff60), (0xffe0, 0xffe6), (0x1f1e6, 0x1f1ff), (0x1f300, 0x1f64f), (0x1f680, 0x1f6ff),
     (0x1f900, 0x1faff), (0x20000, 0x2fffd), (0x30000, 0x3fffd),
 ];
 
@@ -182,18 +252,18 @@ const GFX: [u16; 31] = [
 impl Term {
     pub fn new(cols: usize, rows: usize, sb_cap: usize, fg: u32, bg: u32) -> Term {
         let blank = Cell { cp: 0, fg, bg, attr: 0 };
-        let mk = || (0..rows).map(|_| Line { cells: vec![blank; cols], wrapped: false }).collect();
+        let mk = || (0..rows).map(|_| Line::new(cols, blank)).collect();
         let mut t = Term {
             cols, rows,
             screens: [mk(), mk()],
             alt: 0,
             sb: VecDeque::new(),
             sb_cap, sb_base: 0, view: 0,
-            dirty: vec![true; rows],
-            all_dirty: true,
+            dirty: vec![3; rows],
+            other_keys: Keyboard::default(),
             x: 0, y: 0, fg, bg, attr: 0, def_fg: fg, def_bg: bg,
             top: 0, bot: rows - 1, pend: false,
-            modes: Modes { awm: true, tcem: true, ..Default::default() },
+            modes: Modes::initial(),
             saved: [Saved::default(); 2],
             tabs: vec![],
             g0: false, g1: false, cs: 0, last: 0,
@@ -202,7 +272,6 @@ impl Term {
             osc: vec![], esc_str: false,
             ucp: 0, uneed: 0, uhave: 0,
             out: vec![],
-            title: None,
             clip: None,
         };
         t.reset_tabs();
@@ -218,7 +287,22 @@ impl Term {
     }
 
     pub fn mark(&mut self, y: usize) {
-        if y < self.rows { self.dirty[y] = true }
+        if let Some(row) = self.dirty.get_mut(y + self.view) { *row = 3 }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.dirty.fill(3);
+    }
+
+    pub fn changed(&self) -> bool {
+        self.dirty.contains(&3)
+    }
+
+    pub fn take_row(&mut self, row: usize, surface: usize) -> bool {
+        let mask = 1 << surface;
+        let redraw = self.dirty[row] & mask != 0;
+        self.dirty[row] &= !mask;
+        redraw
     }
 
     #[cfg(test)]
@@ -234,6 +318,15 @@ impl Term {
         self.sb_base + (self.sb.len() - self.view + d) as u64
     }
 
+    pub fn contents(&self) -> Span {
+        let screen = self.sb_base + self.sb.len() as u64;
+        let start = if self.alt == 0 { self.sb_base } else { screen };
+        let end = (start..screen + self.rows as u64).rev().find(|&id| {
+            self.line_at(id).is_some_and(|l| l.cells.iter().any(|c| c.cp != 0))
+        })?;
+        Some(((start, 0), (end, self.cols - 1)))
+    }
+
     pub fn line_at(&self, id: u64) -> Option<&Line> {
         let rel = id.checked_sub(self.sb_base)? as usize;
         if rel < self.sb.len() { self.sb.get(rel) } else { self.screens[self.alt].get(rel - self.sb.len()) }
@@ -241,9 +334,15 @@ impl Term {
 
     fn clear_cells(&mut self, y: usize, x0: usize, x1: usize) {
         let b = self.blank();
-        let cols = self.cols;
+        let end = x1.min(self.cols);
+        if x0 >= end { return }
+        self.unlink_wide(y, x0);
+        self.unlink_wide(y, end - 1);
+        let full = end == self.cols;
         let line = self.line_mut(y);
-        for c in &mut line.cells[x0.min(cols)..x1.min(cols)] { *c = b }
+        line.erase_clusters(x0, end);
+        line.cells[x0..end].fill(b);
+        if full { line.wrapped = false }
         self.mark(y);
     }
 
@@ -256,7 +355,7 @@ impl Term {
     }
 
     fn sb_push(&mut self, mut line: Line) -> Option<Line> {
-        if self.sb_cap == 0 || self.alt != 0 { return Some(line) }
+        if self.sb_cap == 0 { return Some(line) }
         if !line.wrapped { Self::trim_blank(&mut line.cells, self.def_bg) }
         let evicted = if self.sb.len() == self.sb_cap {
             self.sb_base += 1;
@@ -275,20 +374,15 @@ impl Term {
         let b = self.blank();
         if to_sb && self.alt == 0 && top == 0 && bot == self.rows - 1 {
             for i in 0..n {
-                let l = std::mem::replace(&mut self.screens[0][top + i], Line { cells: vec![], wrapped: false });
-                let mut fresh = self.sb_push(l).unwrap_or(Line { cells: vec![], wrapped: false });
-                fresh.cells.clear();
-                fresh.cells.resize(self.cols, b);
-                fresh.wrapped = false;
-                self.screens[0][top + i] = fresh;
+                let l = std::mem::take(&mut self.screens[0][i]);
+                self.screens[0][i] = self.sb_push(l).unwrap_or_default();
             }
         }
         self.screens[self.alt][top..=bot].rotate_left(n);
         for l in &mut self.screens[self.alt][bot + 1 - n..=bot] {
-            l.cells.fill(b);
-            l.wrapped = false;
+            l.reset(self.cols, b);
         }
-        self.all_dirty = true;
+        self.invalidate();
     }
 
     fn scroll_down(&mut self, top: usize, bot: usize, n: usize) {
@@ -297,24 +391,24 @@ impl Term {
         let b = self.blank();
         self.screens[self.alt][top..=bot].rotate_right(n);
         for l in &mut self.screens[self.alt][top..top + n] {
-            l.cells.fill(b);
-            l.wrapped = false;
+            l.reset(self.cols, b);
         }
-        self.all_dirty = true;
+        self.invalidate();
     }
 
     fn use_alt(&mut self, alt: bool) {
         if self.alt == alt as usize { return }
+        std::mem::swap(&mut self.modes.keys, &mut self.other_keys);
         self.alt = alt as usize;
+        self.pend = false;
         if alt {
             let b = self.blank();
             for l in &mut self.screens[1] {
-                l.cells.fill(b);
-                l.wrapped = false;
+                l.reset(self.cols, b);
             }
         }
         self.view = 0;
-        self.all_dirty = true;
+        self.invalidate();
     }
 
     fn move_to(&mut self, y: i64, x: i64) {
@@ -329,7 +423,6 @@ impl Term {
             self.scroll_up(self.top, self.bot, 1, true);
         } else if self.y < self.rows - 1 {
             self.y += 1;
-            self.mark(self.y);
         }
         self.pend = false;
     }
@@ -343,6 +436,7 @@ impl Term {
         let cols = self.cols;
         let line = self.line_mut(y);
         if line.cells[x].attr & TAIL != 0 && x > 0 {
+            line.erase_clusters(x - 1, x);
             line.cells[x - 1].cp = b' ' as u32;
             line.cells[x - 1].attr &= !WIDE;
         }
@@ -355,6 +449,24 @@ impl Term {
     fn put_char(&mut self, cp: u32) {
         let cp = self.map_charset(cp);
         let w = width(cp);
+        if (w == 0 || cp >= 0x1f000) && (self.pend || self.x > 0) {
+            let y = self.y;
+            let mut x = if self.pend { self.x } else { self.x - 1 };
+            let line = self.line_mut(y);
+            if line.cells[x].attr & TAIL != 0 { x = x.saturating_sub(1) }
+            let base = line.cells[x].cp;
+            let cluster = line.cluster(x);
+            let flag = (0x1f1e6..=0x1f1ff).contains(&base) && (0x1f1e6..=0x1f1ff).contains(&cp) && cluster.is_none();
+            if base != 0 && (w == 0 || flag || cluster.is_some_and(|s| s.ends_with('\u{200d}'))) {
+                if !matches!(cp, 0x200b | 0x200e..=0x200f | 0x202a..=0x202e | 0x2060..=0x206f | 0xfeff) {
+                    if let Some(c) = char::from_u32(cp) {
+                        line.extend(x, c);
+                        self.mark(y);
+                    }
+                }
+                return;
+            }
+        }
         if w == 0 { return }
         if self.pend && self.modes.awm {
             self.line_mut(self.y).wrapped = true;
@@ -374,6 +486,7 @@ impl Term {
         self.unlink_wide(self.y, self.x);
         let cell = Cell { cp, fg: self.fg, bg: self.bg, attr: self.attr | if w == 2 { WIDE } else { 0 } };
         let (x, y) = (self.x, self.y);
+        self.line_mut(y).erase_clusters(x, x + w);
         self.line_mut(y).cells[x] = cell;
         if w == 2 && x + 1 < self.cols {
             self.unlink_wide(y, x + 1);
@@ -405,6 +518,7 @@ impl Term {
 
     fn tab_back(&mut self, n: usize) {
         for _ in 0..n {
+            if self.x == 0 { break }
             while self.x > 0 { self.x -= 1; if self.tabs[self.x] { break } }
         }
         self.pend = false;
@@ -454,27 +568,51 @@ impl Term {
         for y in 0..self.rows { self.clear_cells(y, 0, self.cols) }
         self.top = 0;
         self.bot = self.rows - 1;
-        self.modes = Modes { awm: true, tcem: true, ..Default::default() };
+        self.modes = Modes::initial();
+        self.other_keys = Keyboard::default();
+        self.last = 0;
+        self.view = 0;
         self.g0 = false;
         self.g1 = false;
         self.cs = 0;
         self.saved = [Saved::default(); 2];
         self.reset_tabs();
         self.move_to(0, 0);
-        self.all_dirty = true;
+        self.invalidate();
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
-        let (cols, rows) = (cols.max(2), rows.max(2));
+        let (cols, rows) = (cols.clamp(2, 1024), rows.clamp(2, 512));
         if cols == self.cols && rows == self.rows { return }
         let blank = Cell { cp: 0, fg: self.def_fg, bg: self.def_bg, attr: 0 };
+        let primary_y = if self.alt == 0 { self.y } else { self.saved[0].y.min(self.rows - 1) };
+        let push = (primary_y + 1).saturating_sub(rows);
+        let pull = rows.saturating_sub(self.rows).min(self.sb.len());
+        if push != 0 {
+            self.screens[0].rotate_left(push);
+            for i in self.rows - push..self.rows {
+                let line = std::mem::take(&mut self.screens[0][i]);
+                self.sb_push(line);
+            }
+        }
+        if pull != 0 {
+            let lines = self.sb.drain(self.sb.len() - pull..);
+            self.screens[0].splice(..0, lines);
+        }
+        if self.alt == 0 { self.y = primary_y - push + pull }
+        if self.saved[0].set { self.saved[0].y = self.saved[0].y.saturating_sub(push) + pull }
         for scr in &mut self.screens {
-            for l in scr.iter_mut() { l.cells.resize(cols, blank) }
-            scr.resize_with(rows, || Line { cells: vec![blank; cols], wrapped: false });
+            scr.resize_with(rows, || Line::new(cols, blank));
+            for l in scr.iter_mut() {
+                if l.cells.len() != cols {
+                    l.cells.resize(cols, blank);
+                    l.repair(blank);
+                }
+            }
         }
         self.cols = cols;
         self.rows = rows;
-        self.dirty.resize(rows, true);
+        self.dirty.resize(rows, 3);
         self.reset_tabs();
         self.top = 0;
         self.bot = rows - 1;
@@ -482,419 +620,7 @@ impl Term {
         self.y = self.y.min(rows - 1);
         self.view = 0;
         self.pend = false;
-        self.all_dirty = true;
-    }
-
-    fn palette(&self, idx: u32) -> u32 {
-        match idx {
-            0..=15 => PALETTE[idx as usize],
-            16..=231 => {
-                let c = idx - 16;
-                let f = |v: u32| if v > 0 { v * 40 + 55 } else { 0 };
-                f(c / 36) << 16 | f(c / 6 % 6) << 8 | f(c % 6)
-            }
-            232..=255 => {
-                let v = (idx - 232) * 10 + 8;
-                v << 16 | v << 8 | v
-            }
-            _ => self.def_fg,
-        }
-    }
-
-    fn param(&self, i: usize, def: u32) -> u32 {
-        let count = self.np + (self.seen || self.np > 0) as usize;
-        if i >= count || self.params[i] == 0 { def } else { self.params[i] }
-    }
-
-    fn param_count(&self) -> usize {
-        self.np + (self.seen || self.np > 0) as usize
-    }
-
-    fn colon_run(&self, i: usize) -> usize {
-        (i + 1..16).take_while(|&j| self.colon >> j & 1 != 0).count()
-    }
-
-    fn sgr_color(&self, count: usize, i: usize) -> (usize, Option<u32>) {
-        let run = self.colon_run(i);
-        if i + 1 >= count { return (1, None) }
-        match self.params[i + 1] {
-            5 => (3, (i + 2 < count).then(|| self.palette(self.params[i + 2]))),
-            2 => {
-                let base = if run >= 5 { i + 3 } else { i + 2 };
-                let rgb = (base + 2 < count).then(|| {
-                    (self.params[base] & 255) << 16 | (self.params[base + 1] & 255) << 8 | (self.params[base + 2] & 255)
-                });
-                (base + 3 - i, rgb)
-            }
-            _ => (2, None),
-        }
-    }
-
-    fn sgr(&mut self) {
-        let count = self.param_count();
-        if count == 0 { self.sgr_reset(); return }
-        let mut i = 0;
-        while i < count {
-            match self.params[i] {
-                0 => self.sgr_reset(),
-                1 => self.attr |= BOLD,
-                2 => self.attr |= FAINT,
-                4 => {
-                    let run = self.colon_run(i);
-                    if run > 0 && self.params[i + 1] == 0 { self.attr &= !UNDER } else { self.attr |= UNDER }
-                    i += run;
-                }
-                7 => self.attr |= REV,
-                9 => self.attr |= STRIKE,
-                21 => self.attr |= UNDER,
-                22 => self.attr &= !(BOLD | FAINT),
-                24 => self.attr &= !UNDER,
-                27 => self.attr &= !REV,
-                29 => self.attr &= !STRIKE,
-                38 => { let (adv, c) = self.sgr_color(count, i); if let Some(c) = c { self.fg = c } i += adv - 1 }
-                39 => self.fg = self.def_fg,
-                48 => { let (adv, c) = self.sgr_color(count, i); if let Some(c) = c { self.bg = c } i += adv - 1 }
-                49 => self.bg = self.def_bg,
-                p @ 30..=37 => self.fg = self.palette(p - 30),
-                p @ 40..=47 => self.bg = self.palette(p - 40),
-                p @ 90..=97 => self.fg = self.palette(p - 82),
-                p @ 100..=107 => self.bg = self.palette(p - 92),
-                _ => {}
-            }
-            i += 1;
-        }
-    }
-
-    fn mode_value(&self, m: u32) -> Option<bool> {
-        Some(match m {
-            1 => self.modes.ckm,
-            6 => self.modes.origin,
-            7 => self.modes.awm,
-            25 => self.modes.tcem,
-            47 | 1047 | 1049 => self.alt != 0,
-            1000 | 1002 | 1003 => self.modes.mouse == m,
-            1004 => self.modes.focus,
-            1006 => self.modes.sgr_mouse,
-            2004 => self.modes.paste,
-            2026 => self.modes.sync,
-            _ => return None,
-        })
-    }
-
-    fn dec_mode(&mut self, m: u32, set: bool) {
-        match m {
-            1 => self.modes.ckm = set,
-            6 => {
-                self.modes.origin = set;
-                self.move_to(if set { self.top as i64 } else { 0 }, 0);
-            }
-            7 => self.modes.awm = set,
-            25 => { self.modes.tcem = set; self.mark(self.y) }
-            47 | 1047 => self.use_alt(set),
-            1048 => if set { self.save_cursor() } else { self.restore_cursor() },
-            1049 => {
-                if set { self.save_cursor(); self.use_alt(true) } else { self.use_alt(false); self.restore_cursor() }
-            }
-            1000 | 1002 | 1003 => {
-                if set { self.modes.mouse = m } else if self.modes.mouse == m { self.modes.mouse = 0 }
-            }
-            1004 => self.modes.focus = set,
-            1006 => self.modes.sgr_mouse = set,
-            2004 => self.modes.paste = set,
-            2026 => self.modes.sync = set,
-            _ => {}
-        }
-    }
-
-    fn csi(&mut self, fin: u8) {
-        let n = self.param(0, 1) as usize;
-        let ni = n as i64;
-        match fin {
-            b'@' => {
-                let n = n.min(self.cols - self.x);
-                let (x, cols) = (self.x, self.cols);
-                self.line_mut(self.y).cells[x..cols].rotate_right(n);
-                self.clear_cells(self.y, x, x + n);
-            }
-            b'A' => { let lim = if self.y >= self.top { self.top } else { 0 }; self.y = self.y.saturating_sub(n).max(lim); self.pend = false }
-            b'B' | b'e' => { let lim = if self.y <= self.bot { self.bot } else { self.rows - 1 }; self.y = (self.y + n).min(lim); self.pend = false }
-            b'C' | b'a' => { self.x = (self.x + n).min(self.cols - 1); self.pend = false }
-            b'D' => { self.x = self.x.saturating_sub(n); self.pend = false }
-            b'E' => { self.x = 0; for _ in 0..n { self.linefeed() } }
-            b'F' => { self.x = 0; for _ in 0..n { self.reverse_index() } }
-            b'G' | b'`' => { let y = self.y as i64 - if self.modes.origin { self.top as i64 } else { 0 }; self.move_to(y, ni - 1) }
-            b'H' | b'f' => self.move_to(self.param(0, 1) as i64 - 1, self.param(1, 1) as i64 - 1),
-            b'I' => self.tab_forward(n),
-            b'J' => match self.param(0, 0) {
-                0 => {
-                    self.clear_cells(self.y, self.x, self.cols);
-                    for y in self.y + 1..self.rows { self.clear_cells(y, 0, self.cols) }
-                }
-                1 => {
-                    for y in 0..self.y { self.clear_cells(y, 0, self.cols) }
-                    self.clear_cells(self.y, 0, self.x + 1);
-                }
-                2 => for y in 0..self.rows { self.clear_cells(y, 0, self.cols) },
-                3 => {
-                    self.sb_base += self.sb.len() as u64;
-                    self.sb.clear();
-                    self.view = 0;
-                    self.all_dirty = true;
-                }
-                _ => {}
-            },
-            b'K' => match self.param(0, 0) {
-                0 => self.clear_cells(self.y, self.x, self.cols),
-                1 => self.clear_cells(self.y, 0, self.x + 1),
-                2 => self.clear_cells(self.y, 0, self.cols),
-                _ => {}
-            },
-            b'L' => if (self.top..=self.bot).contains(&self.y) { self.scroll_down(self.y, self.bot, n) },
-            b'M' => if (self.top..=self.bot).contains(&self.y) { self.scroll_up(self.y, self.bot, n, false) },
-            b'P' => {
-                let n = n.min(self.cols - self.x);
-                let (x, cols) = (self.x, self.cols);
-                self.line_mut(self.y).cells[x..cols].rotate_left(n);
-                self.clear_cells(self.y, cols - n, cols);
-            }
-            b'S' => self.scroll_up(self.top, self.bot, n, true),
-            b'T' => self.scroll_down(self.top, self.bot, n),
-            b'X' => self.clear_cells(self.y, self.x, self.x + n),
-            b'Z' => self.tab_back(n),
-            b'b' => {
-                if self.last != 0 {
-                    for _ in 0..n.min(self.cols * self.rows) { self.put_char(self.last) }
-                }
-            }
-            b'c' => {
-                if self.privc == b'>' { self.out.extend(b"\x1b[>0;0;0c") }
-                else if self.privc == 0 && self.param(0, 0) == 0 { self.out.extend(b"\x1b[?6c") }
-            }
-            b'd' => self.move_to(ni - 1, self.x as i64),
-            b'g' => {
-                if self.param(0, 0) == 3 { self.tabs.fill(false) } else { self.tabs[self.x] = false }
-            }
-            b'h' | b'l' => {
-                if self.privc == b'?' {
-                    for i in 0..self.param_count() { self.dec_mode(self.params[i], fin == b'h') }
-                }
-            }
-            b'm' => if self.privc == 0 { self.sgr() },
-            b'n' => match self.param(0, 0) {
-                5 => self.out.extend(b"\x1b[0n"),
-                6 => {
-                    let r = self.y - if self.modes.origin { self.top } else { 0 } + 1;
-                    self.out.extend(format!("\x1b[{};{}R", r, self.x + 1).as_bytes());
-                }
-                _ => {}
-            },
-            b'p' => {
-                if self.inter == b'!' {
-                    self.modes.tcem = true;
-                    self.modes.origin = false;
-                    self.modes.awm = true;
-                    self.modes.ckm = false;
-                    self.top = 0;
-                    self.bot = self.rows - 1;
-                    self.sgr_reset();
-                    self.g0 = false;
-                    self.g1 = false;
-                    self.cs = 0;
-                    self.saved = [Saved::default(); 2];
-                } else if self.inter == b'$' && self.privc == b'?' {
-                    let m = self.param(0, 0);
-                    let v = match self.mode_value(m) { Some(true) => 1, Some(false) => 2, None => 0 };
-                    self.out.extend(format!("\x1b[?{};{}$y", m, v).as_bytes());
-                }
-            }
-            b'r' => {
-                if self.privc == 0 {
-                    let top = (self.param(0, 1) as usize).saturating_sub(1);
-                    let bot = (self.param(1, self.rows as u32) as usize - 1).min(self.rows - 1);
-                    if top < bot {
-                        self.top = top;
-                        self.bot = bot;
-                        self.move_to(if self.modes.origin { top as i64 } else { 0 }, 0);
-                    }
-                }
-            }
-            b's' => if self.privc == 0 { self.save_cursor() },
-            b'u' => if self.privc == 0 { self.restore_cursor() },
-            _ => {}
-        }
-    }
-
-    fn osc_dispatch(&mut self) {
-        let osc = std::mem::take(&mut self.osc);
-        if osc.len() >= OSC_MAX { return }
-        let mut it = osc.splitn(2, |&b| b == b';');
-        let num = it.next().unwrap_or(&[]);
-        if !num.iter().all(|b| b.is_ascii_digit()) { return }
-        let cmd: u32 = std::str::from_utf8(num).ok().and_then(|s| s.parse().ok()).unwrap_or(u32::MAX);
-        match (cmd, it.next()) {
-            (0 | 2, Some(payload)) => {
-                let mut s = String::from_utf8_lossy(payload).into_owned();
-                s.retain(|c| !c.is_control());
-                s.truncate(255);
-                self.title = Some(s);
-            }
-            (52, Some(payload)) => {
-                let mut p = payload.splitn(2, |&b| b == b';');
-                let (_, data) = (p.next(), p.next().unwrap_or(&[]));
-                if !data.is_empty() && data != b"?" {
-                    if let Some(text) = b64_decode(data) { self.clip = Some(text) }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn esc(&mut self, b: u8) {
-        self.st = St::Ground;
-        match b {
-            b'[' => {
-                self.params = [0; 16];
-                self.np = 0;
-                self.seen = false;
-                self.colon = 0;
-                self.privc = 0;
-                self.inter = 0;
-                self.st = St::Csi;
-            }
-            b']' => { self.osc.clear(); self.esc_str = false; self.st = St::Osc }
-            b'P' | b'X' | b'^' | b'_' => { self.esc_str = false; self.st = St::Str }
-            b'(' | b')' | b'#' => self.st = St::EscInt(b),
-            b'7' => self.save_cursor(),
-            b'8' => self.restore_cursor(),
-            b'D' => self.linefeed(),
-            b'E' => { self.x = 0; self.linefeed() }
-            b'H' => self.tabs[self.x] = true,
-            b'M' => self.reverse_index(),
-            b'c' => self.reset_all(),
-            0x1b => self.st = St::Esc,
-            _ => {}
-        }
-    }
-
-    fn step(&mut self, b: u8) {
-        match self.st {
-            St::Ground => {
-                if self.uneed > 0 {
-                    match self.utf8_push(b) {
-                        Ok(Some(cp)) => self.put_char(cp),
-                        Ok(None) => {}
-                        Err(()) => {
-                            self.put_char(0xfffd);
-                            if b < 0x80 || b >= 0xc0 { self.step(b) }
-                        }
-                    }
-                    return;
-                }
-                match b {
-                    0x1b => self.st = St::Esc,
-                    0..=0x1f | 0x7f => self.ctrl(b),
-                    0x20..=0x7e => self.put_char(b as u32),
-                    _ => match self.utf8_push(b) {
-                        Ok(Some(cp)) => self.put_char(cp),
-                        Ok(None) => {}
-                        Err(()) => self.put_char(0xfffd),
-                    },
-                }
-            }
-            St::Esc => self.esc(b),
-            St::EscInt(i) => {
-                match i {
-                    b'(' => self.g0 = b == b'0',
-                    b')' => self.g1 = b == b'0',
-                    _ => {}
-                }
-                self.st = St::Ground;
-            }
-            St::Csi | St::CsiInt => {
-                match b {
-                    0x1b => { self.st = St::Esc; return }
-                    0x18 | 0x1a => { self.st = St::Ground; return }
-                    0..=0x1f => { self.ctrl(b); return }
-                    _ => {}
-                }
-                if self.st == St::Csi {
-                    match b {
-                        b'0'..=b'9' => {
-                            self.params[self.np] = (self.params[self.np] * 10 + (b - b'0') as u32).min(65535);
-                            self.seen = true;
-                            return;
-                        }
-                        b';' | b':' => {
-                            if self.np < 15 {
-                                self.np += 1;
-                                if b == b':' { self.colon |= 1 << self.np }
-                            }
-                            self.seen = true;
-                            return;
-                        }
-                        b'<'..=b'?' => {
-                            if !self.seen && self.np == 0 { self.privc = b }
-                            return;
-                        }
-                        _ => {}
-                    }
-                }
-                match b {
-                    0x20..=0x2f => { self.inter = b; self.st = St::CsiInt }
-                    0x40..=0x7e => { self.st = St::Ground; self.csi(b) }
-                    _ => {}
-                }
-            }
-            St::Osc => {
-                if self.esc_str {
-                    self.esc_str = false;
-                    self.st = St::Ground;
-                    if b == b'\\' { self.osc_dispatch() } else { self.st = St::Esc; self.step(b) }
-                    return;
-                }
-                match b {
-                    7 => { self.st = St::Ground; self.osc_dispatch() }
-                    0x1b => self.esc_str = true,
-                    0x18 | 0x1a => self.st = St::Ground,
-                    _ => if self.osc.len() < OSC_MAX { self.osc.push(b) },
-                }
-            }
-            St::Str => {
-                if self.esc_str {
-                    self.esc_str = b == 0x1b;
-                    if !self.esc_str { self.st = St::Ground }
-                    return;
-                }
-                match b {
-                    0x1b => self.esc_str = true,
-                    7 | 0x18 | 0x1a => self.st = St::Ground,
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    fn utf8_push(&mut self, b: u8) -> Result<Option<u32>, ()> {
-        if self.uneed == 0 {
-            match b {
-                0..=0x7f => return Ok(Some(b as u32)),
-                0xc0..=0xdf => { self.ucp = (b & 0x1f) as u32; self.uneed = 1 }
-                0xe0..=0xef => { self.ucp = (b & 0x0f) as u32; self.uneed = 2 }
-                0xf0..=0xf7 => { self.ucp = (b & 0x07) as u32; self.uneed = 3 }
-                _ => return Err(()),
-            }
-            self.uhave = 0;
-            return Ok(None);
-        }
-        if b & 0xc0 != 0x80 { self.uneed = 0; return Err(()) }
-        self.ucp = self.ucp << 6 | (b & 0x3f) as u32;
-        self.uhave += 1;
-        if self.uhave < self.uneed { return Ok(None) }
-        let (cp, n) = (self.ucp, self.uneed);
-        self.uneed = 0;
-        let bad = (n == 1 && cp < 0x80) || (n == 2 && cp < 0x800) || (n == 3 && cp < 0x10000)
-            || (0xd800..=0xdfff).contains(&cp) || cp > 0x10ffff;
-        Ok(Some(if bad { 0xfffd } else { cp }))
+        self.invalidate();
     }
 
     fn put_run(&mut self, run: &[u8]) {
@@ -910,6 +636,7 @@ impl Term {
             self.unlink_wide(y, x);
             self.unlink_wide(y, x + n - 1);
             let (fg, bg, attr) = (self.fg, self.bg, self.attr);
+            self.line_mut(y).erase_clusters(x, x + n);
             for (cell, &b) in self.line_mut(y).cells[x..x + n].iter_mut().zip(&run[i..i + n]) {
                 *cell = Cell { cp: b as u32, fg, bg, attr };
             }
@@ -924,184 +651,4 @@ impl Term {
         }
     }
 
-    pub fn feed(&mut self, buf: &[u8]) {
-        let mut i = 0;
-        while i < buf.len() {
-            let b = buf[i];
-            if b >= 0x20 && b < 0x7f && self.st == St::Ground && self.uneed == 0
-                && !if self.cs == 1 { self.g1 } else { self.g0 }
-            {
-                let end = buf[i..]
-                    .iter()
-                    .position(|&c| !(0x20..0x7f).contains(&c))
-                    .map_or(buf.len(), |p| i + p);
-                self.put_run(&buf[i..end]);
-                i = end;
-            } else {
-                self.step(b);
-                i += 1;
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn dump(t: &Term) -> String {
-        let mut s = String::new();
-        for y in 0..t.rows {
-            let mut row = String::new();
-            let mut keep = 0;
-            for c in &t.line(y).cells {
-                if c.attr & TAIL != 0 { continue }
-                if c.cp == 0 { row.push('.') } else {
-                    row.push(char::from_u32(c.cp).unwrap());
-                    keep = row.len();
-                }
-            }
-            row.truncate(keep);
-            s.push_str(&row);
-            if y < t.rows - 1 { s.push('\n') }
-        }
-        s + &format!("@{},{}", t.y, t.x)
-    }
-
-    fn run(cols: usize, rows: usize, input: &str) -> Term {
-        let mut t = Term::new(cols, rows, 100, 0xffffff, 0);
-        t.feed(input.as_bytes());
-        t
-    }
-
-    #[test]
-    fn golden() {
-        for (cols, rows, input, want) in [
-            (10, 3, "hello", "hello\n\n@0,5"),
-            (10, 3, "ab\r\ncd", "ab\ncd\n@1,2"),
-            (10, 3, "0123456789X", "0123456789\nX\n@1,1"),
-            (10, 3, "0123456789", "0123456789\n\n@0,9"),
-            (10, 3, "\x1b[2;2HX", "\n.X\n@1,2"),
-            (10, 3, "junk\x1b[2J\x1b[2;2HX", "\n.X\n@1,2"),
-            (10, 3, "abcdef\x1b[1;3H\x1b[K", "ab\n\n@0,2"),
-            (10, 4, "\x1b[2;3r\x1b[3;1Ha\nb", "\na\n.b\n@2,2"),
-            (10, 3, "A\x1b[?1049hZAP\x1b[?1049l", "A\n\n@0,1"),
-            (10, 3, "abcd\r\x1b[2@\x1b[2P", "abcd\n\n@0,0"),
-            (10, 4, "a\r\nb\r\nc\x1b[2;1H\x1b[1L", "a\n\nb\nc@1,0"),
-            (8, 3, "漢X", "漢X\n\n@0,3"),
-            (4, 3, "abc漢", "abc\n漢\n@1,2"),
-            (10, 3, "\u{1b}(0qx\u{1b}(B", "─│\n\n@0,2"),
-            (10, 3, "a\x1b[3b", "aaaa\n\n@0,4"),
-        ] {
-            assert_eq!(dump(&run(cols, rows, input)), want, "input {:?}", input);
-        }
-        let mut t = Term::new(10, 3, 100, 0xffffff, 0);
-        t.feed(b"\xc3(z");
-        assert_eq!(dump(&t), "\u{fffd}(z\n\n@0,3");
-    }
-
-    #[test]
-    fn pyrepl_backspace() {
-        // byte-for-byte echo of python 3.13's pyrepl: startup, type "abc", press backspace once
-        let session: &[&[u8]] = &[
-            b"\x1b[?2004h\x1b[?1h\x1b=\x1b[?25l\x1b[1A\n\x1b[1;35m>>> \x1b[0m\x1b[4D\x1b[?12l\x1b[?25h\x1b[4C",
-            b"\x1b[?25l\x1b[4D\x1b[1;35m>>> \x1b[0ma\x1b[5D\x1b[?12l\x1b[?25h\x1b[5C",
-            b"\x1b[?25l\x1b[5D\x1b[1;35m>>> \x1b[0mab\x1b[6D\x1b[?12l\x1b[?25h\x1b[6C",
-            b"\x1b[?25l\x1b[6D\x1b[1;35m>>> \x1b[0mabc\x1b[7D\x1b[?12l\x1b[?25h\x1b[7C",
-            b"\x1b[?25l\x1b[7D\x1b[K\x1b[1;35m>>> \x1b[0mab\x1b[6D\x1b[?12l\x1b[?25h\x1b[6C",
-        ];
-        let mut whole = Term::new(100, 30, 100, 0xffffff, 0);
-        let mut split = Term::new(100, 30, 100, 0xffffff, 0);
-        for chunk in session {
-            whole.feed(chunk);
-            for b in chunk.iter() { split.feed(&[*b]) }
-        }
-        for t in [&whole, &split] {
-            assert_eq!(dump(t).lines().nth(1).unwrap(), ">>> ab");
-            assert_eq!((t.y, t.x), (1, 6));
-        }
-    }
-
-    #[test]
-    fn responses() {
-        for (input, want) in [
-            ("\x1b[c", "\x1b[?6c"),
-            ("\x1b[>c", "\x1b[>0;0;0c"),
-            ("\x1b[5n", "\x1b[0n"),
-            ("\x1b[5;7H\x1b[6n", "\x1b[5;7R"),
-            ("\x1b[?2026$p", "\x1b[?2026;2$y"),
-            ("\x1b[?2026h\x1b[?2026$p", "\x1b[?2026;1$y"),
-            ("\x1b[?999$p", "\x1b[?999;0$y"),
-        ] {
-            let t = run(80, 24, input);
-            assert_eq!(String::from_utf8_lossy(&t.out), want, "input {:?}", input);
-        }
-    }
-
-    #[test]
-    fn osc52_clipboard() {
-        let t = run(10, 2, "\x1b]52;c;aGVsbG8=\x07");
-        assert_eq!(t.clip.as_deref(), Some(&b"hello"[..]));
-
-        let t = run(10, 2, "\x1b]52;c;?\x07");
-        assert_eq!(t.clip, None);
-        assert_eq!(t.out, b"");
-
-        let t = run(10, 2, "\x1b]52;;aGk=\x07");
-        assert_eq!(t.clip.as_deref(), Some(&b"hi"[..]));
-
-        let t = run(10, 2, "\x1b]52;c;!!notbase64!!\x07");
-        assert_eq!(t.clip, None);
-
-        let t = run(10, 2, "\x1b]52;c;\x07");
-        assert_eq!(t.clip, None);
-    }
-
-    #[test]
-    fn colors_scrollback_title() {
-        let t = run(10, 2, "\x1b[31mA\x1b[48;2;1;2;3mB\x1b[38;5;255mC\x1b[38:2::10:20:30mD");
-        let row = &t.line(0).cells;
-        assert_eq!(row[0].fg, 0xcd3131);
-        assert_eq!(row[1].bg, 0x010203);
-        assert_eq!(row[2].fg, 0xeeeeee);
-        assert_eq!(row[3].fg, 0x0a141e);
-
-        let t = run(10, 2, "a\r\nb\r\nc");
-        assert_eq!(t.sb.len(), 1);
-        assert_eq!(t.sb[0].cells[0].cp, b'a' as u32);
-
-        let t = run(10, 2, "\x1b]2;hi there\x07");
-        assert_eq!(t.title.as_deref(), Some("hi there"));
-    }
-
-    #[test]
-    fn bench_feed() {
-        let mut t = Term::new(120, 40, 1000, 0xffffff, 0);
-        let line = "the quick brown fox jumps over the lazy dog 0123456789 !@#$%^&*() ~fin\r\n".repeat(1000);
-        let n = 200;
-        let start = std::time::Instant::now();
-        for _ in 0..n { t.feed(line.as_bytes()) }
-        let mbs = (line.len() * n) as f64 / start.elapsed().as_secs_f64() / 1e6;
-        println!("feed: {:.0} MB/s", mbs);
-    }
-
-    #[test]
-    fn fuzz_smoke() {
-        let mut state = 0x9e3779b97f4a7c15u64;
-        let mut rng = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        for _ in 0..2000 {
-            let n = 512 + (rng() % 2048) as usize;
-            let buf: Vec<u8> = (0..n).map(|_| (rng() >> 8) as u8).collect();
-            let mut t = Term::new((rng() % 120 + 2) as usize, (rng() % 60 + 2) as usize, 50, 0xffffff, 0);
-            t.feed(b"\x1b[");
-            t.feed(&buf);
-            t.resize((rng() % 120 + 2) as usize, (rng() % 60 + 2) as usize);
-            t.feed(&buf[..n / 2]);
-        }
-    }
 }
